@@ -197,6 +197,15 @@ static inline const u16  Le             = 1;
 static inline const bool IsLittleEndian = *reinterpret_cast<const char*>(&Le) == 1;
 
 
+// std::swap is not constexpr until C++20
+template<typename T>
+constexpr void swap_constexpr(T& a, T& b) {
+    T tmp = a;
+    a     = b;
+    b     = tmp;
+}
+
+
 template<typename T, usize MaxSize>
 class ValueList {
 
@@ -437,13 +446,6 @@ class PRNG {
     template<typename T>
     T rand() {
         return T(rand64());
-    }
-
-    // Special generator used to fast init magic numbers.
-    // Output values only have 1/8th of their bits set on average.
-    template<typename T>
-    T sparse_rand() {
-        return T(rand64() & rand64() & rand64());
     }
 };
 
