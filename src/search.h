@@ -117,6 +117,7 @@ struct Stack {
     PVMoves*                    pv;
     PieceToHistory*             continuationHistory;
     CorrectionHistory<PieceTo>* continuationCorrectionHistory;
+    CaptureHistoryEntry*        captureEntry;
     int                         ply;
     Move                        currentMove;
     Move                        excludedMove;
@@ -127,7 +128,6 @@ struct Stack {
     bool                        ttPv;
     bool                        ttHit;
     bool                        followPV;
-    bool                        captureToAttacked;
     int                         cutoffCnt;
     int                         reduction;
     int                         priorNMPFailHigh;
@@ -139,7 +139,10 @@ struct Stack {
 // fail low). Score is normally set at -VALUE_INFINITE for all non-pv moves.
 struct RootMove {
 
-    explicit RootMove(Move m) { pv.push_back(m); }
+    explicit RootMove(Move m) {
+        pv.push_back(m);
+        previousPV.push_back(m);
+    }
     bool extract_ponder_from_tt(const TranspositionTable& tt, Position& pos);
     bool is_inexact() const { return inexactLower || inexactUpper; }
     bool is_exact_loss() const {
