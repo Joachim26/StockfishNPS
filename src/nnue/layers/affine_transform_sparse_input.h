@@ -102,16 +102,6 @@ class AffineTransformSparseInput {
         return !stream.fail();
     }
 
-    // Write network parameters
-    bool write_parameters(std::ostream& stream) const {
-        write_little_endian<BiasType>(stream, biases, OutputDimensions);
-
-        for (IndexType i = 0; i < OutputDimensions * PaddedInputDimensions; ++i)
-            write_little_endian<WeightType>(stream, weights[get_weight_index(i)]);
-
-        return !stream.fail();
-    }
-
     usize get_content_hash() const {
         usize h = 0;
         hash_combine(h, get_raw_data_hash(biases));
@@ -179,10 +169,14 @@ class AffineTransformSparseInput {
         // into separate dependency chains and merge at the end
         constexpr IndexType NumRegs =
     #if (defined(USE_VNNI) && defined(USE_AVX512)) || defined(USE_NEON_DOTPROD)
+          // Most NEON impls have late forwarding of the vdotq accumulation,
+          // making the split unnecessary, but Apple silicon does not.
           3 * NumAccums;
     #elif defined(USE_AVXVNNI)
           2 * NumAccums;
     #else
+          // We don't split on AVX2/SSSE3 because the dependency chain is the
+          // 1-cycle (v)paddd, and the latency of the other instrs is immaterial.
           NumAccums;
     #endif
 

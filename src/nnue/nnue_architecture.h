@@ -86,13 +86,6 @@ struct NetworkArchitecture {
             && fc_2.read_parameters(stream);
     }
 
-    // Write network parameters
-    bool write_parameters(std::ostream& stream) const {
-        return fc_0.write_parameters(stream) && ac_0.write_parameters(stream)
-            && fc_1.write_parameters(stream) && ac_1.write_parameters(stream)
-            && fc_2.write_parameters(stream);
-    }
-
     i32 propagate(const TransformedFeatureType* transformedFeatures,
                   const NNZInfo<L1>&            nnzInfo) const {
         struct alignas(CacheLineSize) Buffer {
@@ -137,7 +130,7 @@ struct NetworkArchitecture {
         constexpr i64 denominator =
           static_cast<i64>(HiddenOneVal) * static_cast<i64>(1U << WeightScaleBits) * 2;
 
-        i32 outputValue = static_cast<i32>((static_cast<i64>(fwdOut) * multiplier) / denominator);
+        i32 outputValue = static_cast<i32>(static_cast<i64>(fwdOut) * multiplier / denominator);
         return outputValue;
     }
 

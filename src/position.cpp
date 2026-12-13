@@ -37,6 +37,7 @@
 #include "movegen.h"
 #include "syzygy/tbprobe.h"
 #include "uci.h"
+#include "zobrist.h"
 
 using std::string;
 
@@ -46,43 +47,6 @@ using namespace Attacks;
 
 namespace Zobrist {
 
-// constexpr-generated Zobrist constants
-struct Keys {
-    Key psq[PIECE_NB][SQUARE_NB];
-    Key enpassant[FILE_NB];
-    Key castling[CASTLING_RIGHT_NB];
-};
-
-constexpr Keys generate_keys() {
-    Keys k{};
-    u64  s    = 1070372;
-    auto next = [&s] {
-        s ^= s >> 12;
-        s ^= (s << 25) & 0xFFFFFFFFFFFFFFFFULL;
-        s ^= s >> 27;
-        return Key((s * 2685821657736338717ULL) & 0xFFFFFFFFFFFFFFFFULL);
-    };
-    for (Piece pc : {W_PAWN, W_KNIGHT, W_BISHOP, W_ROOK, W_QUEEN, W_KING, B_PAWN, B_KNIGHT,
-                     B_BISHOP, B_ROOK, B_QUEEN, B_KING})
-        for (Square sq = SQ_A1; sq <= SQ_H8; ++sq)
-            k.psq[pc][sq] = next() << 1;
-    // Pawns on these squares will promote: keep the impossible placements zero
-    for (Square sq = SQ_A8; sq <= SQ_H8; ++sq)
-        k.psq[W_PAWN][sq] = Key(0);
-    for (Square sq = SQ_A1; sq <= SQ_H1; ++sq)
-        k.psq[B_PAWN][sq] = Key(0);
-    for (auto& e : k.enpassant)
-        e = next() << 1;
-    for (auto& c : k.castling)
-        c = next() << 1;
-    return k;
-}
-
-constexpr Keys keys = generate_keys();
-
-constexpr auto& psq       = keys.psq;
-constexpr auto& enpassant = keys.enpassant;
-constexpr auto& castling  = keys.castling;
 // The least significant bit of keys is used to store the side to move.
 // The psq, enpassant and castling keys should have that bit set to zero.
 constexpr Key side = 1ULL;
@@ -379,7 +343,7 @@ std::optional<PositionSetError> Position::set(const string& fenStr, bool isChess
 
         if (isdigit(token))
         {
-            const int diff = (token - '0');
+            const int diff = token - '0';
             if (diff < 1 || diff > 8)
                 return PositionSetError("Invalid FEN. Invalid number of squares to skip.");
 
@@ -447,7 +411,7 @@ std::optional<PositionSetError> Position::set(const string& fenStr, bool isChess
     if (token != 'w' && token != 'b')
         return PositionSetError(std::string("Invalid FEN. Invalid side to move: ")
                                 + std::string(1, token));
-    sideToMove = (token == 'w' ? WHITE : BLACK);
+    sideToMove = token == 'w' ? WHITE : BLACK;
     if (!(ss >> token) || !isspace(token) || ss.eof())
         return PositionSetError("Invalid FEN. Expected whitespace after side to move.");
 
@@ -520,7 +484,7 @@ std::optional<PositionSetError> Position::set(const string& fenStr, bool isChess
             st->epSquare = make_square(File(col - 'a'), Rank(row - '1'));
 
             Bitboard pawns = attacks_bb(PAWN, st->epSquare, ~sideToMove) & pieces(sideToMove, PAWN);
-            Bitboard target = (pieces(~sideToMove, PAWN) & (st->epSquare + pawn_push(~sideToMove)));
+            Bitboard target = pieces(~sideToMove, PAWN) & (st->epSquare + pawn_push(~sideToMove));
             Bitboard occ    = pieces() ^ target ^ st->epSquare;
 
             // En passant square will be considered only if
@@ -672,7 +636,7 @@ Key Position::compute_material_key() const {
     Key k = 0;
     for (Piece pc : Pieces)
         for (int cnt = 0; cnt < pieceCount[pc]; ++cnt)
-            k ^= Zobrist::psq[pc][8 + cnt];
+            k ^= Zobrist::material(pc, cnt);
     return k;
 }
 
@@ -1003,7 +967,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
 
         k ^= Zobrist::psq[captured][capsq];
         st->materialKey ^=
-          Zobrist::psq[captured][8 + pieceCount[captured] - (m.type_of() != EN_PASSANT)];
+          Zobrist::material(captured, pieceCount[captured] - (m.type_of() != EN_PASSANT));
 
         // Reset rule 50 counter
         st->rule50    = 0;
@@ -1070,8 +1034,8 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
             // Update hash keys
             // Zobrist::psq[pc][to] is zero, so we don't need to clear it
             k ^= Zobrist::psq[promotion][to];
-            st->materialKey ^= Zobrist::psq[promotion][8 + pieceCount[promotion]]
-                             ^ Zobrist::psq[pc][8 + pieceCount[pc] - 1];
+            st->materialKey ^= Zobrist::material(promotion, pieceCount[promotion])
+                             ^ Zobrist::material(pc, pieceCount[pc] - 1);
             st->nonPawnKey[us] ^= Zobrist::psq[promotion][to];
 
             if (pt <= BISHOP)
@@ -1099,6 +1063,9 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
 
     // Update the key with the final value
     st->key = k;
+
+    // Switch side before prefetching to get correct history entries
+    sideToMove = ~sideToMove;
 
     if (history)
     {
@@ -1133,8 +1100,6 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
 
     // Calculate checkers bitboard (if move gives check)
     st->checkersBB = givesCheck ? attackers_to(square<KING>(them)) & pieces(us) : 0;
-
-    sideToMove = ~sideToMove;
 
     // Update king attacks used for fast check detection
     set_extra_bitboards();
@@ -1599,10 +1564,8 @@ bool Position::is_repetition(int ply) const { return st->repetition && st->repet
 // of positions since the last capture or pawn move.
 bool Position::has_repeated() const {
     for (int i = 0; i <= st->repWindow - 4; ++i)
-    {
         if (stateInfos[(stateIdx - i) & (MAX_HIST - 1)].repetition)
             return true;
-    }
     return false;
 }
 
