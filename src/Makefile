@@ -68,6 +68,7 @@ endif
 ifeq ($(target_windows),yes)
 	EXE = stockfish.exe
 else ifneq (,$(findstring wasm,$(ARCH)))
+	TARGET_KERNEL := Emscripten
 	EXE = stockfish.js
 else
 	EXE = stockfish
@@ -90,7 +91,7 @@ SRCS = attacks.cpp benchmark.cpp bitboard.cpp evaluate.cpp main.cpp \
 
 OTHER_SRCS = universal/entry_x86.cpp universal/entry_arm64.cpp universal/entry_riscv64.cpp universal/nnue_embed.cpp
 
-HEADERS = attacks.h benchmark.h bitboard.h evaluate.h misc.h movegen.h movepick.h history.h \
+HEADERS = attacks.h benchmark.h bitboard.h evaluate.h geometry.h history.h misc.h movegen.h movepick.h \
 		nnue/nnue_misc.h nnue/features/k32h3.h nnue/features/full_threats.h \
 		nnue/features/pp_3wide.h nnue/layers/affine_transform.h nnue/layers/affine_transform_sparse_input.h \
 		nnue/layers/clipped_relu.h nnue/layers/sqr_clipped_relu.h nnue/nnue_accumulator.h \
@@ -156,14 +157,14 @@ ifeq ($(ARCH),)
 endif
 
 ifeq ($(ARCH), native)
-   override ARCH := $(shell "$(SHELL)" ../scripts/get_native_properties.sh | cut -d " " -f 1)
+   override ARCH := $(shell CXX='$(CXX)' COMPCXX='$(COMPCXX)' "$(SHELL)" ../scripts/get_native_properties.sh | cut -d " " -f 1)
 endif
 
 # explicitly check for the list of supported architectures (as listed with make help),
 # the user can override with `make ARCH=x86-64-avx512icl SUPPORTED_ARCH=true`
 ifeq ($(ARCH), $(filter $(ARCH), \
                  x86-64-universal x86-64-avx512icl x86-64-vnni512 x86-64-avx512 x86-64-avxvnni \
-                 x86-64-bmi2 x86-64-avx2 x86-64-sse41-popcnt x86-64-modern x86-64-ssse3 x86-64-sse3-popcnt \
+                 x86-64-bmi2 x86-64-avx2 x86-64-sse41-popcnt \
                  x86-64 x86-32-sse41-popcnt x86-32-sse2 x86-32 ppc-64 ppc-64-altivec ppc-64-vsx ppc-32 e2k \
                  armv7 armv7-neon armv8 armv8-dotprod arm64-universal apple-silicon general-64 general-32 riscv64 \
                  riscv64-rva23 riscv64-universal loongarch64 loongarch64-lsx loongarch64-lasx wasm32 wasm32-relaxed-simd))
@@ -248,23 +249,7 @@ ifeq ($(findstring -sse2,$(ARCH)),-sse2)
 	sse2 = yes
 endif
 
-ifeq ($(findstring -ssse3,$(ARCH)),-ssse3)
-	sse = yes
-	sse2 = yes
-	ssse3 = yes
-endif
-
 ifeq ($(findstring -sse41,$(ARCH)),-sse41)
-	sse = yes
-	sse2 = yes
-	ssse3 = yes
-	sse41 = yes
-endif
-
-ifeq ($(findstring -modern,$(ARCH)),-modern)
-        $(warning *** ARCH=$(ARCH) is deprecated, defaulting to ARCH=x86-64-sse41-popcnt. Execute `make help` for a list of available architectures. ***)
-        $(shell sleep 5)
-	popcnt = yes
 	sse = yes
 	sse2 = yes
 	ssse3 = yes
@@ -579,7 +564,7 @@ ifeq ($(COMP),clang)
 	CXXFLAGS += -pedantic -Wextra -Wshadow -Wmissing-prototypes \
 	            -Wconditional-uninitialized -flax-vector-conversions=none
 
-	ifeq ($(filter $(TARGET_KERNEL),Darwin OpenBSD FreeBSD),)
+	ifeq ($(filter $(TARGET_KERNEL),Darwin OpenBSD FreeBSD Emscripten),)
 	ifeq ($(target_windows),)
 	ifneq ($(RTLIB),compiler-rt)
 		LDFLAGS += -latomic
@@ -727,7 +712,11 @@ endif
 ### 3.3 Optimization
 ifeq ($(optimize),yes)
 
-	CXXFLAGS += -O3 -funroll-loops -fno-stack-protector
+	CXXFLAGS += -O3 -fno-stack-protector
+	# AVX512ICL already explicitly unrolls the fixed-size NNUE kernels.
+	ifneq ($(comp)-$(avx512icl),gcc-yes)
+		CXXFLAGS += -funroll-loops
+	endif
 
 	ifeq ($(comp),gcc)
 		ifeq ($(OS), Android)
@@ -746,6 +735,17 @@ ifeq ($(optimize),yes)
 			endif
 		endif
 	endif
+
+	# Most Linux toolchains build position independent executables by default. Without
+	# that, lookup tables are indexed directly, like with -mdynamic-no-pic above.
+	# Android requires PIE.
+	ifeq ($(TARGET_KERNEL)-$(arch),Linux-x86_64)
+		ifeq ($(filter Android,$(OS))$(filter yes,$(target_windows)),)
+			CXXFLAGS += -fno-pie
+			LDFLAGS += -no-pie
+		endif
+	endif
+
 ###  -mcpu=native
 	ifeq ($(comp),clang)
 		clangmajorversion := $(shell $(CXX) -dumpversion 2>/dev/null | cut -f1 -d.)
@@ -952,6 +952,7 @@ ifeq ($(debug),no)
 # GCC on some systems.
 	else ifeq ($(comp),gcc)
 		ifeq ($(gccisclang),)
+			lto_jobs := jobserver
 			# lto-partition=balanced is much faster on multi-core systems and
 			# has not been observed to reduce performance for gcc > 13.
 			# It is however not compatible with universal builds.
@@ -961,8 +962,12 @@ ifeq ($(debug),no)
 				CXXFLAGS += -flto -flto-partition=one
 			else
 				CXXFLAGS += -flto -flto-partition=balanced
+				# Native GCC may not be able to use the MSYS2 make jobserver.
+				ifneq ($(filter MINGW64_NT-%,$(KERNEL)),)
+					lto_jobs := auto
+				endif
 			endif
-			LDFLAGS += $(CXXFLAGS) -flto=jobserver
+			LDFLAGS += $(CXXFLAGS) -flto=$(lto_jobs)
 		else
 			CXXFLAGS += -flto=full
 			LDFLAGS += $(CXXFLAGS)
@@ -1023,9 +1028,6 @@ help:
 	echo "x86-64-bmi2             > x86 64-bit with bmi2 support" && \
 	echo "x86-64-avx2             > x86 64-bit with avx2 support" && \
 	echo "x86-64-sse41-popcnt     > x86 64-bit with sse41 and popcnt support" && \
-	echo "x86-64-modern           > deprecated, currently x86-64-sse41-popcnt" && \
-	echo "x86-64-ssse3            > x86 64-bit with ssse3 support" && \
-	echo "x86-64-sse3-popcnt      > x86 64-bit with sse3 compile and popcnt support" && \
 	echo "x86-64                  > x86 64-bit generic (with sse2 support)" && \
 	echo "x86-32-sse41-popcnt     > x86 32-bit with sse41 and popcnt support" && \
 	echo "x86-32-sse2             > x86 32-bit with sse2 support" && \
@@ -1069,7 +1071,7 @@ help:
 	echo "make -j profile-build ARCH=x86-64-avxvnni" && \
 	echo "make -j profile-build ARCH=x86-64-avxvnni COMP=gcc CXX=g++-12.0" && \
 	echo 'make -j profile-build ARCH=x86-64-universal RUN_PREFIX="/path/to/sde -future --" CXX=g++-15' && \
-	echo "make -j build ARCH=x86-64-ssse3 COMP=clang" && \
+	echo "make -j build ARCH=x86-64-sse41-popcnt COMP=clang" && \
 	echo ""
 ifneq ($(SUPPORTED_ARCH), true)
 	@echo "Specify a supported architecture with the ARCH option for more details"
@@ -1493,7 +1495,7 @@ UNIVERSAL_FINAL_FLAGS := -fno-exceptions -Os \
 ifeq ($(TARGET_KERNEL),Darwin)
   UNIVERSAL_FINAL_FLAGS += $(mac_target_flags)
 else ifeq ($(TARGET_KERNEL),Linux)
-  UNIVERSAL_FINAL_FLAGS += -static-libstdc++ -static-libgcc
+  UNIVERSAL_FINAL_FLAGS += -static-libstdc++ -static-libgcc $(filter -no-pie,$(LDFLAGS))
   ifeq ($(COMP),ndk)
     UNIVERSAL_FINAL_FLAGS += -static
   else
@@ -1555,7 +1557,7 @@ profile-build: UOBJ_TGT := universal-object-pgo
 profile-build: $(UNIVERSAL_EXE)
 
 # Download nnue files once in src/ (reused by every sub-arch via --embed-dir).
-$(NET_SENTINEL): | $(TEMP_DIR)
+$(NET_SENTINEL): evaluate.h | $(TEMP_DIR)
 	@cd "$(CURDIR)" && "$(SHELL)" ../scripts/net.sh $(EMBED_DIR_SUPPORTED)
 	@touch $@
 
@@ -1570,7 +1572,7 @@ $(UNIVERSAL_ENTRY_OBJ): $(UNIVERSAL_ENTRY_SRC) $$(call check_force,$$(call cmd_r
 # Symlink tracked top-level items from src/ into temp_builds/<arch>/.
 slice_links = $(addprefix $(@D)/,$(TRACKED_TOP))
 missing_slice_links = $(filter-out $(wildcard $(slice_links)),$(slice_links))
-$(TEMP_DIR)/%/.setup: Makefile $$(if $$(missing_slice_links),FORCE) | $(TEMP_DIR)
+$(TEMP_DIR)/%/.setup: Makefile $(SRCS) $(HEADERS) $$(if $$(missing_slice_links),FORCE) | $(TEMP_DIR)
 	@if [ -d "$(@D)" ]; then \
 		find "$(@D)" -type l -exec rmdir {} + 2>/dev/null || true; \
 		rm -rf "$(@D)"; \
