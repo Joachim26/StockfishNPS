@@ -18,12 +18,11 @@
 
 #include "network.h"
 
-#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <optional>
-#include <type_traits>
+#include <string>
 #include <vector>
 #include <filesystem>
 
@@ -81,9 +80,8 @@ bool read_parameters(std::istream& stream, T& reference) {
 
 }  // namespace Detail
 
-void Network::export_embedded([[maybe_unused]] const std::optional<fs::path>& filename) {
-#if defined(UNIVERSAL_BINARY) || (!defined(_MSC_VER) && !defined(NNUE_EMBEDDING_OFF))
-    if (gEmbeddedNNUESize)
+void Network::export_embedded(const std::optional<fs::path>& filename) {
+    if (has_embedded() && gEmbeddedNNUESize)
     {
         const auto    actualFilename = filename.value_or(EvalFile::defaultName);
         std::ofstream stream(actualFilename, std::ios::binary);
@@ -96,7 +94,6 @@ void Network::export_embedded([[maybe_unused]] const std::optional<fs::path>& fi
                   << sync_endl;
         return;
     }
-#endif
 
     sync_cout << "No embedded network to export" << sync_endl;
 }
@@ -118,23 +115,27 @@ void Network::load(const fs::path& rootDirectory, fs::path evalfilePath, EvalFil
     for (const auto& directory : dirs)
         if (evalFile.current != evalfilePath)
             load_external(directory, evalfilePath, evalFile);
+
+    if (!initialized)
+        evalFile.current.reset();
 }
 
 int Network::layer_stack(const Position& pos) const {
-    const Color stm    = pos.side_to_move();
-    const int   band   = (pos.count<ALL_PIECES>() - 1) / 4;
-    const int   queens = 2 * bool(pos.pieces(stm, QUEEN)) + bool(pos.pieces(~stm, QUEEN));
+    const Color    stm    = pos.side_to_move();
+    const unsigned band   = (unsigned(pos.count<ALL_PIECES>()) - 1) / 4;
+    const int      queens = 2 * bool(pos.pieces(stm, QUEEN)) + bool(pos.pieces(~stm, QUEEN));
 
     // Pawn layout: 0 if pawns stand on both board halves, 1 if on one half only, 2 if there are no pawns
     constexpr Bitboard QueenSide = FileABB | FileBBB | FileCBB | FileDBB;
     const Bitboard     pawns     = pos.pieces(PAWN);
-    const int          layout    = !pawns ? 2 : (pawns & QueenSide) && (pawns & ~QueenSide) ? 0 : 1;
+    const int          layout    = !(pawns & QueenSide) + !(pawns & ~QueenSide);
 
-    // Officers are the pieces other than pawns and kings
-    const auto officers = [&](Color c) {
-        return popcount(pos.pieces(c) & ~pos.pieces(PAWN, KING));
+    // Drop one officer per side. Any remaining bit means that side has at least two.
+    const auto extraOfficers = [&](Color c) {
+        const Bitboard officers = pos.pieces(c) & ~pos.pieces(PAWN, KING);
+        return officers & (officers - 1);
     };
-    const bool many = std::max(officers(WHITE), officers(BLACK)) >= 2;
+    const bool many = extraOfficers(WHITE) | extraOfficers(BLACK);
 
     return layerStackIndex[((band * 4 + queens) * 3 + layout) * 2 + many];
 }
@@ -233,13 +234,9 @@ NnueEvalTrace Network::trace_evaluate(const Position&    pos,
 
 void Network::load_external(const fs::path& dir, const fs::path& evalfilePath, EvalFile& evalFile) {
     std::ifstream stream(dir / evalfilePath, std::ios::binary);
-    auto          description = load(stream);
 
-    if (description.has_value())
-    {
-        evalFile.current        = evalfilePath;
-        evalFile.netDescription = description.value();
-    }
+    if (load(stream))
+        evalFile.current = evalfilePath;
 }
 
 
@@ -247,10 +244,7 @@ void Network::load_internal(EvalFile& evalFile) {
     // C++ way to prepare a buffer for a memory stream
     class MemoryBuffer: public std::basic_streambuf<char> {
        public:
-        MemoryBuffer(char* p, usize n) {
-            setg(p, p, p + n);
-            setp(p, p + n);
-        }
+        MemoryBuffer(char* p, usize n) { setg(p, p, p + n); }
     };
 
 #ifdef UNIVERSAL_BINARY_MACOS_X86_SLICE
@@ -262,24 +256,14 @@ void Network::load_internal(EvalFile& evalFile) {
                         usize(gEmbeddedNNUESize));
 
     std::istream stream(&buffer);
-    auto         description = load(stream);
 
-    if (description.has_value())
-    {
-        evalFile.current        = evalFile.defaultName;
-        evalFile.netDescription = description.value();
-    }
+    if (load(stream))
+        evalFile.current = evalFile.defaultName;
 }
 
-
-void Network::initialize() { initialized = true; }
-
-
-std::optional<std::string> Network::load(std::istream& stream) {
-    initialize();
-    std::string description;
-
-    return read_parameters(stream, description) ? std::make_optional(description) : std::nullopt;
+bool Network::load(std::istream& stream) {
+    initialized = read_parameters(stream);
+    return initialized;
 }
 
 
@@ -296,8 +280,16 @@ usize Network::get_content_hash() const {
     return h;
 }
 
-// Read network header
-bool Network::read_header(std::istream& stream, u32* hashValue, std::string* desc) const {
+usize Network::get_layout_hash() {
+    usize h = FeatureTransformer::get_layout_hash();
+    hash_combine(h, NetworkArchitecture::get_layout_hash());
+    hash_combine(h, sizeof(Network));
+    return h;
+}
+
+// Read network header. It also holds a text description of the net, which the
+// engine does not use, so the description is skipped.
+bool Network::read_header(std::istream& stream, u32* hashValue) const {
     u32 version, size;
 
     version    = read_little_endian<u32>(stream);
@@ -306,27 +298,15 @@ bool Network::read_header(std::istream& stream, u32* hashValue, std::string* des
     if (!stream || version != Version)
         return false;
 
-    constexpr u32 Chunk = 4096;
-    char          buf[Chunk];
-
-    desc->clear();
-    for (u32 remaining = size; remaining > 0;)
-    {
-        const u32 want = std::min(remaining, Chunk);
-        stream.read(buf, want);
-        const u32 got = u32(stream.gcount());
-        desc->append(buf, got);
-        if (got != want)
-            return false;
-        remaining -= want;
-    }
-    return !stream.fail();
+    // Skip the net description
+    stream.ignore(size);
+    return stream.good();
 }
 
 
-bool Network::read_parameters(std::istream& stream, std::string& netDescription) {
+bool Network::read_parameters(std::istream& stream) {
     u32 hashValue;
-    if (!read_header(stream, &hashValue, &netDescription))
+    if (!read_header(stream, &hashValue))
         return false;
     if (hashValue != Network::hash)
         return false;
