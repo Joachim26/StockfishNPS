@@ -745,7 +745,7 @@ ifeq ($(optimize),yes)
 			endif
 		endif
 	endif
-###  -mcpu=native
+	
 	ifeq ($(comp),clang)
 		clangmajorversion := $(shell $(CXX) -dumpversion 2>/dev/null | cut -f1 -d.)
 		ifeq ($(shell expr $(clangmajorversion) \< 16),1)
